@@ -54,8 +54,22 @@ class EMIDECSliceDataset(ACDCSliceDataset, EMIDECDataset):
 class EMIDECVolumeDataset(ACDCVolumeDataset, EMIDECDataset):
     pass
 
+from utah_data import UTAH2018Dataset
+
+class UTAH2018SliceDataset(ACDCSliceDataset, UTAH2018Dataset):
+    pass
+
+class UTAH2018VolumeDataset(ACDCVolumeDataset, UTAH2018Dataset):
+    pass
+
 def build_dataset(name,path,patients,mode='train',output_size=(224,224),volume_size=(32,128,128),transforms=None,
                   dataname='ACDC', metadata_path=None):
+    if dataname == 'UTAH2018':
+        dim = MODEL_REGISTRY[name]
+        if dim == '3d':
+            return UTAH2018VolumeDataset(path, patients, mode=mode, volume_size=volume_size, augment=mode=='train')
+        cls = UTAH2018SliceDataset if dim == '2d' else UTAH2018Dataset
+        return cls(path, patients, mode=mode, output_size=output_size, transforms=transforms)
     if dataname == 'EMIDEC':
         dim = MODEL_REGISTRY[name]
         if dim == '3d':

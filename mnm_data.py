@@ -7,7 +7,7 @@ import SimpleITK as sitk
 from dataset import ACDCDataset
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-DATASETS = {'ACDC': 'ACDC_Training_5folds.csv', 'MnM': 'MnMs_Training_5folds.csv', 'EMIDEC': 'EMIDEC_Training_5folds.csv'}
+DATASETS = {'UTAH2018': 'UTAH2018_Training_5folds.csv', 'ACDC': 'ACDC_Training_5folds.csv', 'MnM': 'MnMs_Training_5folds.csv', 'EMIDEC': 'EMIDEC_Training_5folds.csv'}
 
 
 CACHE_METADATA = 'mnm_3d_metadata.csv'

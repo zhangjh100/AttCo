@@ -96,8 +96,11 @@ def main():
         if args.modelname in WAVE_MODELS and saved['base_channels'] != args.base_channels:
             parser.error('Checkpoint configuration uses different base_channels')
     args.csv_path = args.csv_path or str(PROJECT_ROOT / DATASETS[args.dataname])
-    num_classes = 5 if args.dataname == 'EMIDEC' else 4
-    class_names = ('Cavity', 'MYO', 'Infarction', 'NoReflow') if num_classes == 5 else ('RV', 'MYO', 'LV')
+    num_classes = 2 if args.dataname == 'UTAH2018' else 5 if args.dataname == 'EMIDEC' else 4
+    class_names = ('LA',) if num_classes == 2 else ('Cavity', 'MYO', 'Infarction', 'NoReflow') if num_classes == 5 else ('RV', 'MYO', 'LV')
+    if args.dataname == 'UTAH2018':
+        from utah_data import ensure_folds
+        ensure_folds(args.path_image, args.csv_path)
     if args.dataname == 'EMIDEC':
         from emidec_data import ensure_folds
         ensure_folds(args.path_image, args.csv_path)

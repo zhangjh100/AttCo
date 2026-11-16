@@ -127,8 +127,11 @@ def main():
     arg.csv_path = arg.csv_path or str(PROJECT_ROOT / DATASETS[arg.dataname])
     if arg.dataname == 'MnM':
         arg.metadata_path = arg.metadata_path or str(PROJECT_ROOT / 'MnMs_metadata.csv')
-    num_classes = 5 if arg.dataname == 'EMIDEC' else 4
-    class_names = ('Cavity', 'MYO', 'Infarction', 'NoReflow') if num_classes == 5 else ('RV', 'MYO', 'LV')
+    num_classes = 2 if arg.dataname == 'UTAH2018' else 5 if arg.dataname == 'EMIDEC' else 4
+    class_names = ('LA',) if num_classes == 2 else ('Cavity', 'MYO', 'Infarction', 'NoReflow') if num_classes == 5 else ('RV', 'MYO', 'LV')
+    if arg.dataname == 'UTAH2018':
+        from utah_data import ensure_folds
+        ensure_folds(arg.path_image, arg.csv_path)
     if arg.dataname == 'EMIDEC':
         from emidec_data import ensure_folds
         ensure_folds(arg.path_image, arg.csv_path)
