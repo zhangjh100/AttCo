@@ -2,14 +2,14 @@
 import argparse
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import sys
 
-import numpy as np
-import SimpleITK as sitk
+def prepare_dataset(source, output, *, verbose=False):
+    import numpy as np
+    import SimpleITK as sitk
 
-from emidec_data import discover_cases, resample_roi
+    from emidec_geometry import discover_cases, resample_roi
 
-
-def prepare_dataset(source, output):
     source = Path(source).expanduser().resolve()
     output = Path(output).expanduser().resolve()
     if output.is_relative_to(source):
@@ -21,6 +21,8 @@ def prepare_dataset(source, output):
     with TemporaryDirectory(prefix='.emidec-roi-', dir=output.parent) as staging:
         prepared = Path(staging) / 'prepared'
         for patient, (image_path, mask_path) in sorted(cases.items()):
+            if verbose:
+                print(f'Processing {patient}: {image_path}', file=sys.stderr, flush=True)
             image = sitk.ReadImage(str(image_path))
             if image.GetDimension() != 3 or image.GetNumberOfComponentsPerPixel() != 1:
                 raise ValueError(f'Expected scalar 3D EMIDEC image: {patient}')
@@ -50,9 +52,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--input', required=True, type=Path, help='Original EMIDEC directory')
     parser.add_argument('--output', required=True, type=Path, help='New directory for ROI volumes')
+    parser.add_argument('--verbose', action='store_true', help='Log each case before reading it')
     args = parser.parse_args()
     try:
-        count = prepare_dataset(args.input, args.output)
+        count = prepare_dataset(args.input, args.output, verbose=args.verbose)
     except (ValueError, OSError, RuntimeError) as exc:
         parser.exit(1, f'{exc}\n')
     print(f'Prepared {count} EMIDEC cases in {args.output.resolve()}')
