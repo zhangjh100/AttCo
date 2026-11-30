@@ -31,7 +31,12 @@ def prepare_dataset(source, output, *, verbose=False):
             mask = None
             if mask_path is not None:
                 mask = sitk.ReadImage(str(mask_path))
-                if not image.IsSameImageGeometryAs(mask):
+                if (
+                    image.GetSize() != mask.GetSize()
+                    or not np.allclose(image.GetSpacing(), mask.GetSpacing(), rtol=1e-6, atol=0)
+                    or not np.allclose(image.GetOrigin(), mask.GetOrigin(), rtol=0, atol=1e-6)
+                    or not np.allclose(image.GetDirection(), mask.GetDirection(), rtol=0, atol=1e-6)
+                ):
                     raise ValueError(f'Image/mask geometry mismatch: {patient}')
                 if not np.isin(sitk.GetArrayViewFromImage(mask), range(5)).all():
                     raise ValueError(f'Invalid label outside 0..4: {patient}')
