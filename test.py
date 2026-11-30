@@ -62,6 +62,10 @@ def main():
     parser.add_argument('--metadata_path', default=None)
     parser.add_argument('--fold', type=int, choices=range(5), default=0)
     parser.add_argument('--test_batch_size', type=int, default=1)
+    parser.add_argument('--emidec_roi_cache', type=Path,
+                        help='Read preprocessed EMIDEC volumes from this directory')
+    parser.add_argument('--emidec_roi', action='store_true',
+                        help='Use the 112x112 EMIDEC ROI at 1 mm in-plane spacing')
     parser.add_argument('--image_size', type=int, nargs=2, default=(224, 224))
     parser.add_argument('--volume_size', type=int, nargs=3, default=(32,128,128))
     parser.add_argument('--base_channels', type=int, default=16)
@@ -73,12 +77,16 @@ def main():
     parser.add_argument('--csv_output_path', type=Path, default=None,
                         help='Directory for both results CSVs (defaults to --output_path)')
     args = parser.parse_args()
+    args.emidec_roi = args.emidec_roi or args.emidec_roi_cache is not None
+    if args.emidec_roi:
+        if args.dataname != 'EMIDEC' or MODEL_REGISTRY[args.modelname] != '2.5d':
+            parser.error('--emidec_roi requires --dataname EMIDEC and a 2.5D model')
+        from emidec_data import ROI_SIZE
+        args.image_size = ROI_SIZE
     try:
         validate_model_config(args.modelname, args.base_channels, args.image_size, args.volume_size)
     except ValueError as exc:
         parser.error(str(exc))
-    if min(args.image_size) < 64 or any(n % 32 for n in args.image_size):
-        parser.error('--image_size must contain multiples of 32, at least 64')
     if args.test_batch_size < 1 or args.num_workers < 0 or args.base_channels < 8:
         parser.error('Invalid batch size, worker count or base channels')
     device = torch.device('cpu' if args.cpu or not torch.cuda.is_available()
@@ -88,6 +96,8 @@ def main():
         saved = json.loads(config_path.read_text())
         if saved.get('dataname', 'ACDC') != args.dataname:
             parser.error('Checkpoint configuration uses a different dataset')
+        if saved.get('emidec_roi', False) != args.emidec_roi:
+            parser.error('Checkpoint configuration requires the same --emidec_roi setting as training')
         if saved['modelname'] != args.modelname:
             parser.error('Checkpoint configuration uses a different modelname')
         size_key = 'volume_size' if MODEL_REGISTRY[args.modelname] == '3d' else 'image_size'
@@ -109,7 +119,8 @@ def main():
     if not patients:
         raise ValueError('No held-out patients')
     data = build_dataset(args.modelname, args.path_image, patients, mode='val', volume_size=args.volume_size,
-                              transforms=transforms.ToTensor(), output_size=args.image_size, dataname=args.dataname, metadata_path=args.metadata_path)
+                              transforms=transforms.ToTensor(), output_size=args.image_size, dataname=args.dataname, metadata_path=args.metadata_path, emidec_roi=args.emidec_roi,
+                              emidec_roi_cache=args.emidec_roi_cache)
     loader = DataLoader(data, batch_size=args.test_batch_size, shuffle=False,
                         num_workers=args.num_workers, pin_memory=device.type == 'cuda')
     model = build_model(args.modelname, args.base_channels, args.image_size, args.volume_size, num_classes=num_classes)
@@ -129,7 +140,13 @@ def main():
         record = data.volumes[volume_id]
         if len(seen_slices) != int(record['volume_shape'][0]):
             raise ValueError(f'Incomplete volume: {volume_id}')
+        if 'native_image_path' in record:
+            record = dict(record, image_path=record['native_image_path'],
+                          mask_path=record['native_mask_path'])
         reference = read_phase_image(record)
+        if args.emidec_roi:
+            from emidec_data import restore_roi_prediction
+            prediction = sitk.GetArrayFromImage(restore_roi_prediction(prediction, reference))
         target = sitk.GetArrayFromImage(read_phase_image(record, mask=True))
         scores.update(prediction[None], target[None], [volume_id])
         dice = scores.compute()[-1]
@@ -168,7 +185,10 @@ def main():
                     if current_id is not None:
                         finish(current_id, slices, seen)
                     current_id = volume_id
-                    slices = np.zeros(tuple(data.volumes[volume_id]['volume_shape']), dtype=np.uint8)
+                    shape = tuple(data.volumes[volume_id]['volume_shape'])
+                    if args.emidec_roi:
+                        shape = (shape[0], *args.image_size)
+                    slices = np.zeros(shape, dtype=np.uint8)
                     seen = set()
                 z = int(sample['slice_index'][i])
                 if z in seen:

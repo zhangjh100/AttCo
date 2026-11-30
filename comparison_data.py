@@ -63,7 +63,9 @@ class UTAH2018VolumeDataset(ACDCVolumeDataset, UTAH2018Dataset):
     pass
 
 def build_dataset(name,path,patients,mode='train',output_size=(224,224),volume_size=(32,128,128),transforms=None,
-                  dataname='ACDC', metadata_path=None):
+                  dataname='ACDC', metadata_path=None, emidec_roi=False, emidec_roi_cache=None):
+    if (emidec_roi or emidec_roi_cache is not None) and (dataname != 'EMIDEC' or MODEL_REGISTRY[name] != '2.5d'):
+        raise ValueError('EMIDEC physical ROI requires EMIDEC and a 2.5D model')
     if dataname == 'UTAH2018':
         dim = MODEL_REGISTRY[name]
         if dim == '3d':
@@ -75,7 +77,8 @@ def build_dataset(name,path,patients,mode='train',output_size=(224,224),volume_s
         if dim == '3d':
             return EMIDECVolumeDataset(path, patients, mode=mode, volume_size=volume_size, augment=mode=='train')
         cls = EMIDECSliceDataset if dim == '2d' else EMIDECDataset
-        return cls(path, patients, mode=mode, output_size=output_size, transforms=transforms)
+        return cls(path, patients, mode=mode, output_size=output_size, transforms=transforms,
+                   physical_roi=emidec_roi, roi_cache=emidec_roi_cache)
     if dataname not in ('ACDC','MnM'):
         raise ValueError(f'Unknown dataset: {dataname}')
     extra = dict(metadata_path=metadata_path) if dataname == 'MnM' else {}

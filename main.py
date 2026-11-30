@@ -99,17 +99,25 @@ def main():
     parser.add_argument('--metadata_path', default=None, help='MnM ED/ES metadata CSV')
     parser.add_argument('--checkpoint_dir', default='./checkpoint')
 
+    parser.add_argument('--emidec_roi_cache', type=Path,
+                        help='Read preprocessed EMIDEC volumes from this directory')
+    parser.add_argument('--emidec_roi', action='store_true',
+                        help='Use the 112x112 EMIDEC ROI at 1 mm in-plane spacing')
     parser.add_argument('--image_size', type=int, nargs=2, default=(224, 224), metavar=('H', 'W'))
     parser.add_argument('--volume_size', type=int, nargs=3, default=(32,128,128), metavar=('D','H','W'))
     parser.add_argument('--base_channels', type=int, default=16)
     parser.add_argument('--num_workers', type=int, default=0)
     arg = parser.parse_args()
+    arg.emidec_roi = arg.emidec_roi or arg.emidec_roi_cache is not None
+    if arg.emidec_roi:
+        if arg.dataname != 'EMIDEC' or MODEL_REGISTRY[arg.modelname] != '2.5d':
+            parser.error('--emidec_roi requires --dataname EMIDEC and a 2.5D model')
+        from emidec_data import ROI_SIZE
+        arg.image_size = ROI_SIZE
     try:
         validate_model_config(arg.modelname,arg.base_channels,arg.image_size,arg.volume_size)
     except ValueError as exc:
         parser.error(str(exc))
-    if min(arg.image_size) < 64 or any(n % 32 for n in arg.image_size):
-        parser.error('--image_size must contain multiples of 32, at least 64')
     if min(arg.train_batch_size, arg.val_batch_size, arg.epochs) < 1 or arg.num_workers < 0:
         parser.error('Batch sizes and epochs must be positive; num_workers must be non-negative')
     if arg.base_channels < 8:
@@ -155,6 +163,8 @@ def main():
 
         model = build_model(arg.modelname, arg.base_channels, arg.image_size, arg.volume_size, num_classes=num_classes)
         config = dict(vars(arg))
+        if arg.emidec_roi_cache is not None:
+            config['emidec_roi_cache'] = str(arg.emidec_roi_cache.resolve())
         config['input_dim'] = MODEL_REGISTRY[arg.modelname]
         config['initialization'] = ('checkpoint' if arg.pretrained else
                                     'scratch (xavier_uniform_)' if arg.modelname in WAVE_MODELS
@@ -173,8 +183,10 @@ def main():
         # 数据集
         listTrainPatients = list(frame["ID"][frame["Fold_{}".format(fold)] == 1])
         listValPatients = list(frame["ID"][frame["Fold_{}".format(fold)] == 0])
-        train_set = build_dataset(arg.modelname, arg.path_image, listTrainPatients, volume_size=arg.volume_size, transforms=train_transforms, mode="train", output_size=arg.image_size, dataname=arg.dataname, metadata_path=arg.metadata_path)
-        val_set = build_dataset(arg.modelname, arg.path_image, listValPatients, volume_size=arg.volume_size, transforms=val_transforms, mode="val", output_size=arg.image_size, dataname=arg.dataname, metadata_path=arg.metadata_path)
+        train_set = build_dataset(arg.modelname, arg.path_image, listTrainPatients, volume_size=arg.volume_size, transforms=train_transforms, mode="train", output_size=arg.image_size, dataname=arg.dataname, metadata_path=arg.metadata_path, emidec_roi=arg.emidec_roi,
+                              emidec_roi_cache=arg.emidec_roi_cache)
+        val_set = build_dataset(arg.modelname, arg.path_image, listValPatients, volume_size=arg.volume_size, transforms=val_transforms, mode="val", output_size=arg.image_size, dataname=arg.dataname, metadata_path=arg.metadata_path, emidec_roi=arg.emidec_roi,
+                              emidec_roi_cache=arg.emidec_roi_cache)
 
         if not listTrainPatients or not listValPatients or set(listTrainPatients) & set(listValPatients):
             raise ValueError("Expected non-empty, disjoint patient splits")

@@ -31,8 +31,9 @@ def validate_model_config(name, base_channels=16, image_size=(224,224), volume_s
         raise ValueError(f'Unknown model {name}; choose from {tuple(MODEL_REGISTRY)}')
     if base_channels < 8:
         raise ValueError('base_channels must be at least 8')
-    if len(image_size) != 2 or min(image_size)<64 or any(n%32 for n in image_size):
-        raise ValueError('image_size must be multiples of 32, at least 64')
+    wave_roi = MODEL_REGISTRY[name] == '2.5d' and tuple(image_size) == (112, 112)
+    if not wave_roi and (len(image_size) != 2 or min(image_size) < 64 or any(n % 32 for n in image_size)):
+        raise ValueError('image_size must be multiples of 32, at least 64, or 112x112 for a 2.5D model')
     if name in ('MT-UNet', 'TransUNet', 'Mamba-UNet') and tuple(image_size)!=(224,224):
         raise ValueError(f'{name}: this official baseline configuration requires 224x224')
     if len(volume_size)!=3 or min(volume_size)<32 or any(n%16 for n in volume_size):

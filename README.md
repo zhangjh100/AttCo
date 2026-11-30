@@ -144,6 +144,25 @@ python main.py --dataname EMIDEC --path_image /data/EMIDEC --modelname Wave --fo
 python test.py --dataname EMIDEC --path_image /data/EMIDEC --modelname Wave --fold 0 --pretrained checkpoint/EMIDEC/Wave/best_fold_0.pt --save_pred
 ```
 
+For repeated 2.5D training runs, prepare the EMIDEC ROI volumes once and pass
+the output directory with `--emidec_roi_cache`. This option enables the ROI
+pipeline and loads the saved NIfTI volumes directly.
+
+```bash
+python prepare_emidec_roi.py --input /data/EMIDEC --output /data/EMIDEC_roi112
+python main.py --dataname EMIDEC --path_image /data/EMIDEC --modelname Wave --folds 0 --emidec_roi_cache /data/EMIDEC_roi112
+python test.py --dataname EMIDEC --path_image /data/EMIDEC --modelname Wave --fold 0 --pretrained checkpoint/EMIDEC/Wave/best_fold_0.pt --emidec_roi_cache /data/EMIDEC_roi112 --save_pred
+```
+
+Choose a new output directory outside the source dataset. Each MRI and its
+optional label volume are sampled on a centered 112×112 grid with 1 mm in-plane
+spacing, preserving the original slice count, orientation and slice spacing.
+MRI uses linear interpolation and labels use nearest neighbor. Keep
+`--path_image` pointed at the original data for case splits and original-grid
+evaluation. The loader still stacks three adjacent slices and repeats edge
+slices at the volume boundaries. Use `--emidec_roi` without a cache for on-demand
+preprocessing.
+
 The first run creates `EMIDEC_Training_5folds.csv` from labelled cases using
 seed 100 and patient-level five-fold splits (balanced across N/P case suffixes).
 Keep this file for reproducibility; `--csv_path` selects a custom split file.

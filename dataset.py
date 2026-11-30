@@ -338,6 +338,16 @@ class ACDCDataset(MedDataset):
         record = self.volumes[volume_id]
         from mnm_data import read_phase_image
         image_itk = read_phase_image(record)
+        mask_itk = None
+        if self.require_target:
+            mask_itk = read_phase_image(record, mask=True)
+            for getter in ('GetSize', 'GetSpacing', 'GetOrigin', 'GetDirection'):
+                if not np.allclose(getattr(image_itk, getter)(), getattr(mask_itk, getter)()):
+                    raise ValueError(f'Image/mask geometry mismatch: {volume_id}')
+            classes = getattr(self, 'num_classes', 4)
+            if not np.isin(sitk.GetArrayViewFromImage(mask_itk), range(classes)).all():
+                raise ValueError(f'Invalid label outside 0..{classes - 1}: {volume_id}')
+        image_itk, mask_itk = self._prepare_volume_images(image_itk, mask_itk)
         image = sitk.GetArrayFromImage(image_itk).astype(np.float32)
         if image.ndim != 3 or not np.isfinite(image).all():
             raise ValueError(f'Invalid volume: {volume_id}')
@@ -347,22 +357,16 @@ class ACDCDataset(MedDataset):
             if foreground.any():
                 values = image[foreground]
                 image[foreground] = (values - values.mean()) / max(float(values.std()), 1e-6)
-        mask = None
-        if self.require_target:
-            mask_itk = read_phase_image(record, mask=True)
-            for getter in ('GetSize', 'GetSpacing', 'GetOrigin', 'GetDirection'):
-                if not np.allclose(getattr(image_itk, getter)(), getattr(mask_itk, getter)()):
-                    raise ValueError(f'Image/mask geometry mismatch: {volume_id}')
-            mask = sitk.GetArrayFromImage(mask_itk)
-            if not np.isin(mask, range(getattr(self, 'num_classes', 4))).all():
-                raise ValueError('ACDC requires labels 0,1,2,3; do not apply BraTS mapping')
-            mask = mask.astype(np.int64)
+        mask = None if mask_itk is None else sitk.GetArrayFromImage(mask_itk).astype(np.int64)
         result = image, mask
         if self.cache_size:
             self._cache[volume_id] = result
             while len(self._cache) > self.cache_size:
                 self._cache.popitem(last=False)
         return result
+
+    def _prepare_volume_images(self, image, mask):
+        return image, mask
 
     def _region_masks(self, target):
         """ACDC masks; the inherited sampler dispatches directly to this method."""
