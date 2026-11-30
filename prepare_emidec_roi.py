@@ -12,7 +12,7 @@ def prepare_dataset(source, output, *, verbose=False):
 
     source = Path(source).expanduser().resolve()
     output = Path(output).expanduser().resolve()
-    if output.is_relative_to(source):
+    if output == source or source in output.parents:
         raise ValueError('Choose an output directory outside the source dataset')
     if output.exists():
         raise FileExistsError(f'Output already exists: {output}')
