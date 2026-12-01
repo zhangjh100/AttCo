@@ -29,7 +29,7 @@ def patient_results_table(volume_results):
     phases to avoid silently averaging different numbers of observations.
     """
     keys = ['model', 'fold', 'checkpoint', 'patient_id']
-    dice_columns = [c for c in volume_results.columns if c.startswith(('Dice_', 'HD_'))]
+    metric_columns = [c for c in volume_results.columns if c.startswith(('Dice_', 'HD_', 'HD95_', 'ASSD_'))]
     if volume_results.empty:
         raise ValueError('No volume results to summarize')
     if not volume_results['phase'].isin(['ED', 'ES']).all():
@@ -43,9 +43,9 @@ def patient_results_table(volume_results):
         row = dict(zip(keys, identifiers))
         phases = group.set_index('phase')
         for phase in ('ED', 'ES'):
-            for column in dice_columns:
+            for column in metric_columns:
                 row['{}_{}'.format(column, phase)] = float(phases.loc[phase, column])
-        for column in dice_columns:
+        for column in metric_columns:
             row[column] = (row[column + '_ED'] + row[column + '_ES']) / 2
         rows.append(row)
     return pd.DataFrame(rows)
@@ -152,14 +152,19 @@ def main():
         dice = scores.compute()[-1]
         # SimpleITK spacing is XYZ; NumPy masks have axes ZYX.
         spacing = tuple(reversed(reference.GetSpacing()))
-        hd = np.asarray([metrics.Hausdorff_distance(target == c, prediction == c, spacing=spacing)
-                         for c in range(1, num_classes)])
+        distances = np.asarray([
+            metrics.surface_distance_metrics(target == c, prediction == c, spacing=spacing)
+            for c in range(1, num_classes)
+        ])
+        distance_fields = {}
+        for name, values in zip(('HD', 'HD95', 'ASSD'), distances.T):
+            distance_fields[f'{name}_mean_mm'] = float(values.mean())
+            distance_fields.update({f'{name}_{c}_mm': float(v) for c, v in zip(class_names, values)})
         rows.append(dict(model=args.modelname, fold=args.fold,
                          checkpoint=str(Path(args.pretrained).resolve()),
                          volume_id=volume_id, patient_id=record['patient_id'],
                          phase=record['phase'], Dice_mean=float(dice.mean()),
-                         HD_mean_mm=float(hd.mean()),
-                         **{f'HD_{c}_mm': float(v) for c,v in zip(class_names,hd)},
+                         **distance_fields,
                          **{f'Dice_{c}': float(v) for c,v in zip(class_names,dice)}))
         if args.save_pred:
             native = prediction.copy()
@@ -216,11 +221,13 @@ def main():
     mean_dice = scores.compute().mean(axis=0)
     print('Original-grid patient-phase volume Dice:', dict(zip(class_names, mean_dice)))
     print('Mean Dice:', float(mean_dice.mean()))
-    hd_columns = [f'HD_{c}_mm' for c in class_names]
-    mean_hd = patient_results[hd_columns].to_numpy(dtype=float).mean(axis=0)
-    print('Original-grid patient-level 3D HD (mm):', dict(zip(class_names, mean_hd)))
-    print('Mean HD (mm):', float(mean_hd.mean()))
-    print('HD empty-mask rule: both empty = 0; one empty = inf (included in means).')
+    for name in ('HD', 'HD95', 'ASSD'):
+        columns = [f'{name}_{c}_mm' for c in class_names]
+        means = patient_results[columns].to_numpy(dtype=float).mean(axis=0)
+        print(f'Original-grid patient-level 3D {name} (mm):', dict(zip(class_names, means)))
+        print(f'Mean {name} (mm):', float(means.mean()))
+    print('Surface distance empty-mask rule: both empty = 0; one empty = inf (included in means).')
+
 
 
 if __name__ == '__main__':

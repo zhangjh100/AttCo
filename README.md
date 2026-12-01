@@ -186,18 +186,19 @@ Run all five folds on the local dataset:
 python main.py --dataname EMIDEC --path_image D:/data_download/EMIDEC/EMIDEC --folds 0 1 2 3 4
 ```
 
-### Test-time 3D Hausdorff distance
+### Test-time 3D surface distances
 
-`test.py` also reports symmetric maximum Hausdorff distance (HD, not HD95)
-for each foreground class on reconstructed original-resolution 3D volumes.
-Distances use NIfTI spacing in millimetres (XYZ spacing reversed for ZYX arrays).
-The volume CSV adds `HD_<class>_mm` and `HD_mean_mm`; the patient CSV retains
-ED/ES values and their arithmetic means. EMIDEC has one LGE volume per patient.
-The terminal reports patient-level class means and their macro mean.
-Both masks empty yields HD=0; exactly one empty yields HD=inf, retained in
-CSV and averages rather than dropped. This makes missing structures explicit.
-The normal test command enables HD automatically; no additional dependencies
-or command flags are required.
+Evaluation reports maximum Hausdorff distance (HD), HD95, and average symmetric
+surface distance (ASSD) on the original 3D grid in millimeters. All three use
+axial-neighbor surface voxel centers and the original voxel spacing. HD95 is
+the larger of the two directed 95th percentiles (linear interpolation). ASSD
+averages the two directed distance arrays together, weighting each surface voxel
+equally.
+
+Both results CSVs include per-class and foreground mean distances. The patient
+CSV also retains ED/ES results and their arithmetic means where applicable.
+Both empty masks yield 0; exactly one empty mask yields infinity, included in
+the means.
 
 ### WaveFour
 

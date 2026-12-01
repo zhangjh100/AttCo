@@ -171,23 +171,30 @@ def border_map(binary_img, neigh=None):
     return mask & ~ndimage.binary_erosion(mask, structure=structure, border_value=0)
 
 
+def _directed_surface_distances(border_ref, border_seg, spacing):
+    distance_ref = ndimage.distance_transform_edt(~border_ref, sampling=spacing)
+    distance_seg = ndimage.distance_transform_edt(~border_seg, sampling=spacing)
+    return distance_ref[border_seg], distance_seg[border_ref]
+
+
 def border_distance(ref, seg, spacing=None):
     border_ref, border_seg = border_map(ref), border_map(seg)
     if border_ref.shape != border_seg.shape:
         raise ValueError('Masks must have the same shape')
     if not border_ref.any() or not border_seg.any():
         raise ValueError('Use Hausdorff_distance for empty-mask handling')
-    distance_ref = ndimage.distance_transform_edt(~border_ref, sampling=spacing)
-    distance_seg = ndimage.distance_transform_edt(~border_seg, sampling=spacing)
-    return border_seg * distance_ref, border_ref * distance_seg
+    a, b = _directed_surface_distances(border_ref, border_seg, spacing)
+    seg_to_ref, ref_to_seg = np.zeros(border_seg.shape), np.zeros(border_ref.shape)
+    seg_to_ref[border_seg], ref_to_seg[border_ref] = a, b
+    return seg_to_ref, ref_to_seg
 
 
-def Hausdorff_distance(ref, seg, spacing=None):
-    """Symmetric maximum surface distance (HD, not HD95).
+def surface_distance_metrics(ref, seg, spacing=None):
+    """Return maximum HD, HD95 and ASSD from binary-mask surface voxels.
 
-    spacing follows array axis order; physical spacing gives distance in mm.
-    Both empty: 0; exactly one empty: infinity (never silently excluded).
-    Omitting spacing retains the historical pixel/voxel units.
+    HD95 is the larger of the two directed 95th percentiles (linear interpolation).
+    ASSD weights each surface voxel equally across both directions.
+    Spacing follows array axis order. Both empty: 0; one empty: infinity.
     """
     ref, seg = np.asarray(ref, dtype=bool), np.asarray(seg, dtype=bool)
     if ref.shape != seg.shape:
@@ -196,12 +203,20 @@ def Hausdorff_distance(ref, seg, spacing=None):
         spacing = np.asarray(spacing, dtype=float)
         if spacing.shape != (ref.ndim,) or not np.isfinite(spacing).all() or (spacing <= 0).any():
             raise ValueError('spacing must contain one finite positive value per array axis')
-    if not ref.any() and not seg.any():
-        return 0.0
-    if not ref.any() or not seg.any():
-        return float('inf')
-    a, b = border_distance(ref, seg, spacing=spacing)
-    return float(max(a.max(), b.max()))
+    ref_present, seg_present = ref.any(), seg.any()
+    if not ref_present or not seg_present:
+        distance = float('inf') if ref_present or seg_present else 0.0
+        return distance, distance, distance
+    a, b = _directed_surface_distances(border_map(ref), border_map(seg), spacing)
+    hd = float(max(a.max(), b.max()))
+    hd95 = float(max(np.percentile(a, 95), np.percentile(b, 95)))
+    assd = float((a.sum() + b.sum()) / (a.size + b.size))
+    return hd, hd95, assd
+
+
+def Hausdorff_distance(ref, seg, spacing=None):
+    """Symmetric maximum surface distance in spacing units, or voxels by default."""
+    return surface_distance_metrics(ref, seg, spacing)[0]
 
 
 class ACDCDiceMetrics(DiceMetrics):
