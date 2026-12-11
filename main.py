@@ -174,10 +174,14 @@ def main():
             json.dump(config, handle, indent=2)
 
         # Volume normalization and planar resizing are handled by ACDCDataset.
-        train_transforms = transforms.Compose([
-            transforms.Mirroring(p=0.5),
-            transforms.RandomRotation(degrees=15, p=0.5),
-            transforms.ToTensor()])
+        if arg.dataname == 'EMIDEC':
+            from emidec_data import EMIDECAugmentation
+            train_transforms = transforms.Compose([EMIDECAugmentation(), transforms.ToTensor()])
+        else:
+            train_transforms = transforms.Compose([
+                transforms.Mirroring(p=0.5),
+                transforms.RandomRotation(degrees=15, p=0.5),
+                transforms.ToTensor()])
         val_transforms = transforms.Compose([transforms.ToTensor()])
 
         # 数据集
@@ -192,7 +196,12 @@ def main():
             raise ValueError("Expected non-empty, disjoint patient splits")
 
         # 数据加载器
-        train_loader = DataLoader(train_set, batch_size=arg.train_batch_size, shuffle=True, num_workers=arg.num_workers, pin_memory=(device.type == "cuda"))
+        train_sampler = None
+        if arg.dataname == 'EMIDEC' and MODEL_REGISTRY[arg.modelname] != '3d':
+            train_sampler = train_set.lesion_sampler()
+        train_loader = DataLoader(train_set, batch_size=arg.train_batch_size,
+                                  shuffle=train_sampler is None, sampler=train_sampler,
+                                  num_workers=arg.num_workers, pin_memory=(device.type == "cuda"))
         val_loader = DataLoader(val_set, batch_size=arg.val_batch_size, shuffle=False, num_workers=arg.num_workers, pin_memory=(device.type == "cuda"))
         dataloaders = {'train': train_loader, 'val': val_loader}
 

@@ -5,7 +5,7 @@ from scipy.ndimage import zoom, rotate
 from dataset import ACDCDataset
 from models.baselines import MODEL_REGISTRY
 from mnm_data import MnMDataset
-from emidec_data import EMIDECDataset
+from emidec_data import EMIDECAugmentation, EMIDECDataset
 
 class ACDCSliceDataset(ACDCDataset):
     def __getitem__(self,index):
@@ -15,10 +15,11 @@ class ACDCSliceDataset(ACDCDataset):
         return sample
 
 class ACDCVolumeDataset(ACDCDataset):
-    def __init__(self,*args,volume_size=(32,128,128),augment=False,**kwargs):
+    def __init__(self,*args,volume_size=(32,128,128),augment=False,volume_transform=None,**kwargs):
         super().__init__(*args,transforms=None,output_size=None,**kwargs)
         self.volume_ids=list(self.volumes)
         self.volume_size=tuple(volume_size); self.augment=augment
+        self.volume_transform = volume_transform
     def __len__(self): return len(self.volume_ids)
     def __getitem__(self,index):
         key=self.volume_ids[index]; record=self.volumes[key]
@@ -26,7 +27,10 @@ class ACDCVolumeDataset(ACDCDataset):
         factors=tuple(n/o for n,o in zip(self.volume_size,x.shape))
         x=zoom(x,factors,order=1,prefilter=False)
         if y is not None: y=zoom(y,factors,order=0,prefilter=False)
-        if self.augment:
+        if self.volume_transform is not None:
+            augmented = self.volume_transform({'input': x, 'target': y})
+            x, y = augmented['input'], augmented['target']
+        elif self.augment:
             for axis in (1,2):
                 if np.random.random()<0.5:
                     x=np.flip(x,axis).copy()
@@ -75,7 +79,9 @@ def build_dataset(name,path,patients,mode='train',output_size=(224,224),volume_s
     if dataname == 'EMIDEC':
         dim = MODEL_REGISTRY[name]
         if dim == '3d':
-            return EMIDECVolumeDataset(path, patients, mode=mode, volume_size=volume_size, augment=mode=='train')
+            volume_transform = EMIDECAugmentation() if mode == 'train' else None
+            return EMIDECVolumeDataset(path, patients, mode=mode, volume_size=volume_size,
+                                       volume_transform=volume_transform)
         cls = EMIDECSliceDataset if dim == '2d' else EMIDECDataset
         return cls(path, patients, mode=mode, output_size=output_size, transforms=transforms,
                    physical_roi=emidec_roi, roi_cache=emidec_roi_cache)

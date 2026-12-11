@@ -5,10 +5,52 @@ import csv
 import random
 import numpy as np
 import SimpleITK as sitk
+from scipy.ndimage import affine_transform
+from torch.utils.data import WeightedRandomSampler
 from dataset import ACDCDataset
 from emidec_geometry import ROI_SIZE, discover_cases, resample_roi, restore_roi_prediction, roi_reference
 
 CLASS_NAMES = ('Cavity', 'MYO', 'Infarction', 'NoReflow')
+
+
+class EMIDECAugmentation:
+    """Apply one in-plane transform to every image slice and its labels."""
+
+    def __call__(self, sample):
+        image = sample['input']
+        target = sample.get('target')
+        angle = np.deg2rad(np.random.uniform(-30, 30)) if np.random.random() < 0.5 else 0.0
+        scale = np.random.uniform(0.85, 1.15) if np.random.random() < 0.5 else 1.0
+        flips = np.where(np.random.random(2) < 0.5, -1, 1)
+        size = np.asarray(image.shape[-2:])
+        shift = np.random.uniform(-0.05, 0.05, size=2) * size if np.random.random() < 0.3 else np.zeros(2)
+        if angle or scale != 1 or np.any(flips == -1) or np.any(shift):
+            c, s = np.cos(angle), np.sin(angle)
+            inverse = np.diag(flips) @ np.array([[c, s], [-s, c]]) / scale
+            center = (size - 1) / 2
+            offset = center - inverse @ (center + shift)
+            matrix = np.eye(3)
+            matrix[1:, 1:] = inverse
+            volume_offset = (0, *offset)
+            image = affine_transform(image, matrix, volume_offset, order=1, prefilter=False)
+            if target is not None:
+                if target.ndim == 3:
+                    target = affine_transform(target, matrix, volume_offset, order=0, prefilter=False)
+                else:
+                    target = affine_transform(target, inverse, offset, order=0, prefilter=False)
+                sample['target'] = target
+        if np.random.random() < 0.3:
+            gamma = np.random.uniform(0.8, 1.2)
+            foreground = image != 0
+            values = image[foreground]
+            if values.size:
+                low = values.min()
+                span = values.max() - low
+                if span > 0:
+                    image = image.copy()
+                    image[foreground] = ((values - low) / span) ** gamma * span + low
+        sample['input'] = image
+        return sample
 
 
 def ensure_folds(root, path):
@@ -93,6 +135,26 @@ class EMIDECDataset(ACDCDataset):
         if not self.physical_roi:
             return image, mask
         return resample_roi(image, mask)
+
+    def lesion_sampler(self):
+        """Sample center slices with total group weights 1:2:3 (normal, MI, NR)."""
+        groups_by_case = {}
+        for patient, record in self.volumes.items():
+            mask = sitk.ReadImage(record['mask_path'])
+            if self.physical_roi:
+                reader = sitk.ImageFileReader()
+                reader.SetFileName(record['image_path'])
+                reader.ReadImageInformation()
+                mask = sitk.Resample(mask, roi_reference(reader), sitk.Transform(3, sitk.sitkIdentity),
+                                     sitk.sitkNearestNeighbor, 0, sitk.sitkUInt8)
+            labels = sitk.GetArrayViewFromImage(mask)
+            mi = (labels == 3).any(axis=(1, 2))
+            nr = (labels == 4).any(axis=(1, 2))
+            groups_by_case[patient] = np.where(nr, 2, np.where(mi, 1, 0))
+        groups = np.array([groups_by_case[patient][z] for patient, z in self.slice_index])
+        counts = np.bincount(groups, minlength=3)
+        weights = (groups + 1) / counts[groups]
+        return WeightedRandomSampler(weights, num_samples=len(self), replacement=True)
 
     def _region_masks(self, target):
         return {name.lower(): (target == i).unsqueeze(0).float() for i,name in enumerate(CLASS_NAMES,1)}
