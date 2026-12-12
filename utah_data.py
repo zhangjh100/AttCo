@@ -2,12 +2,43 @@
 from collections import OrderedDict
 from pathlib import Path
 import csv
+import hashlib
+import json
 import random
 import numpy as np
 import SimpleITK as sitk
 from dataset import ACDCDataset
 
 CLASS_NAMES = ('LA',)
+SLICE_CACHE_VERSION = 1
+SLICE_CACHE_DTYPE = np.dtype([('image', '<f4'), ('mask', 'u1')])
+
+
+def slice_cache_path(directory, record, output_size, normalize, require_target):
+    sources = []
+    for key in ('image_path', 'mask_path') if require_target else ('image_path',):
+        path = Path(record[key])
+        stat = path.stat()
+        sources.append((str(path), stat.st_size, stat.st_mtime_ns))
+    settings = (SLICE_CACHE_VERSION, sources, tuple(output_size), normalize)
+    digest = hashlib.sha256(json.dumps(settings).encode('utf-8')).hexdigest()
+    return Path(directory) / f'{record["patient_id"]}-{digest[:24]}.npy'
+
+
+def slice_cache_index_path(directory, output_size):
+    height, width = output_size
+    return Path(directory) / f'index-{height}x{width}.json'
+
+
+def open_slice_cache(path, expected_shape):
+    try:
+        array = np.load(path, mmap_mode='r', allow_pickle=False)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f'Cannot open UTAH2018 slice cache {path}. Run prepare_utah_slices.py for the current data and image size.') from exc
+    if not isinstance(array, np.ndarray) or array.shape != expected_shape or array.dtype != SLICE_CACHE_DTYPE:
+        raise ValueError(f'Invalid UTAH2018 slice cache {path}. Remove that file and rerun prepare_utah_slices.py.')
+    return array
+
 
 def discover_cases(root):
     root = Path(root).expanduser().resolve()
@@ -43,18 +74,26 @@ def ensure_folds(root, path, seed=100):
 class UTAH2018Dataset(ACDCDataset):
     num_classes = 2
     def __init__(self, path_root, listPatients, transforms=None, mode='train',
-                 output_size=(224,224), normalize=True, cache_size=1, require_target=None):
+                 output_size=(224,224), normalize=True, cache_size=1, require_target=None, slice_cache=None):
         if mode not in ('train','val','test') or cache_size < 0:
             raise ValueError('Invalid mode or cache size')
         self.patients_ID = list(map(str, listPatients))
         if len(set(self.patients_ID)) != len(self.patients_ID):
             raise ValueError('Duplicate patient IDs')
-        self.path_root = str(Path(path_root).expanduser().resolve())
+        self.path_root = str(Path(path_root).expanduser().resolve()) if path_root is not None else None
         self.transforms, self.mode = transforms, mode
         self.output_size = None if output_size is None else tuple(output_size)
+        if slice_cache is not None and self.output_size is None:
+            raise ValueError('UTAH2018 slice cache requires an output image size')
         self.normalize, self.cache_size = normalize, cache_size
+        self._slice_cache_paths = {}
         self.require_target = mode != 'test' if require_target is None else require_target
         self._cache, self.volumes, self.slice_index = OrderedDict(), {}, []
+        if path_root is None:
+            if slice_cache is None or not self.require_target:
+                raise ValueError('Cache-only UTAH2018 loading requires a labelled slice cache')
+            self._load_cache_index(slice_cache)
+            return
         cases = discover_cases(path_root)
         for patient in self.patients_ID:
             if patient not in cases:
@@ -62,15 +101,60 @@ class UTAH2018Dataset(ACDCDataset):
             image_path, mask_path = cases[patient]
             if self.require_target and mask_path is None:
                 raise FileNotFoundError(f'Missing Contours for {patient}; official test cases have no public labels')
-            image = sitk.ReadImage(str(image_path))
+            image = sitk.ImageFileReader()
+            image.SetFileName(str(image_path))
+            image.ReadImageInformation()
             if image.GetDimension() != 3:
                 raise ValueError(f'Expected 3D UTAH2018 image: {patient}')
             record = dict(patient_id=patient, phase='LGE', frame_index=0,
                           image_path=str(image_path), mask_path=str(mask_path) if mask_path else '',
                           spacing=np.asarray(image.GetSpacing()), origin=np.asarray(image.GetOrigin()),
                           direction=np.asarray(image.GetDirection()), volume_shape=np.asarray(image.GetSize()[::-1]))
+            if slice_cache is not None:
+                path = slice_cache_path(slice_cache, record, self.output_size, normalize, self.require_target)
+                expected_shape = (int(record['volume_shape'][0]), *self.output_size)
+                open_slice_cache(path, expected_shape)
+                self._slice_cache_paths[patient] = (path, expected_shape)
             self.volumes[patient] = record
             self.slice_index.extend((patient,z) for z in range(image.GetSize()[2]))
+
+    def _load_cache_index(self, directory):
+        index_path = slice_cache_index_path(directory, self.output_size)
+        try:
+            with index_path.open(encoding='utf-8') as handle:
+                index = json.load(handle)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f'Cannot read {index_path}. Rerun prepare_utah_slices.py on the source machine and copy the complete cache.') from exc
+        if (index.get('version'), index.get('image_size'), index.get('normalize')) != (
+            SLICE_CACHE_VERSION, list(self.output_size), self.normalize
+        ):
+            raise ValueError(f'Incompatible UTAH2018 cache index: {index_path}')
+        for patient in self.patients_ID:
+            if patient not in index['cases']:
+                raise ValueError(f'UTAH2018 cache index {index_path} is missing patient {patient}. Check the fold CSV.')
+            case = index['cases'][patient]
+            filename = case['file']
+            if filename != Path(filename).name or not filename.endswith('.npy'):
+                raise ValueError(f'Invalid cache filename in {index_path}: {filename}')
+            record = {key: np.asarray(case[key]) for key in ('volume_shape', 'spacing', 'origin', 'direction')}
+            record.update(patient_id=patient, phase='LGE', frame_index=0, image_path='', mask_path='')
+            depth = int(record['volume_shape'][0])
+            path = index_path.parent / filename
+            shape = (depth, *self.output_size)
+            open_slice_cache(path, shape)
+            self._slice_cache_paths[patient] = (path, shape)
+            self.volumes[patient] = record
+            self.slice_index.extend((patient, z) for z in range(depth))
+
+    def _read_slice(self, patient, z):
+        if not self._slice_cache_paths:
+            return super()._read_slice(patient, z)
+        path, shape = self._slice_cache_paths[patient]
+        volume = open_slice_cache(path, shape)
+        indices = [max(0, z - 1), z, min(shape[0] - 1, z + 1)]
+        stack = volume['image'][indices]
+        target = volume['mask'][z].astype(np.int64) if self.require_target else None
+        return stack, target, tuple(self.volumes[patient]['volume_shape'][-2:])
 
     def _region_masks(self, target):
         return {name.lower(): (target == i).unsqueeze(0).float() for i,name in enumerate(CLASS_NAMES,1)}

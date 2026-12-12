@@ -66,6 +66,8 @@ def main():
                         help='Read preprocessed EMIDEC volumes from this directory')
     parser.add_argument('--emidec_roi', action='store_true',
                         help='Use the 112x112 EMIDEC ROI at 1 mm in-plane spacing')
+    parser.add_argument('--utah_slice_cache', type=Path,
+                        help='Read preprocessed UTAH2018 slices from this directory')
     parser.add_argument('--image_size', type=int, nargs=2, default=(224, 224))
     parser.add_argument('--volume_size', type=int, nargs=3, default=(32,128,128))
     parser.add_argument('--base_channels', type=int, default=16)
@@ -77,6 +79,8 @@ def main():
     parser.add_argument('--csv_output_path', type=Path, default=None,
                         help='Directory for both results CSVs (defaults to --output_path)')
     args = parser.parse_args()
+    if args.utah_slice_cache is not None and (args.dataname != 'UTAH2018' or MODEL_REGISTRY[args.modelname] == '3d'):
+        parser.error('--utah_slice_cache requires UTAH2018 and a 2D or 2.5D model')
     args.emidec_roi = args.emidec_roi or args.emidec_roi_cache is not None
     if args.emidec_roi:
         if args.dataname != 'EMIDEC' or MODEL_REGISTRY[args.modelname] != '2.5d':
@@ -120,7 +124,7 @@ def main():
         raise ValueError('No held-out patients')
     data = build_dataset(args.modelname, args.path_image, patients, mode='val', volume_size=args.volume_size,
                               transforms=transforms.ToTensor(), output_size=args.image_size, dataname=args.dataname, metadata_path=args.metadata_path, emidec_roi=args.emidec_roi,
-                              emidec_roi_cache=args.emidec_roi_cache)
+                              emidec_roi_cache=args.emidec_roi_cache, utah_slice_cache=args.utah_slice_cache)
     loader = DataLoader(data, batch_size=args.test_batch_size, shuffle=False,
                         num_workers=args.num_workers, pin_memory=device.type == 'cuda')
     model = build_model(args.modelname, args.base_channels, args.image_size, args.volume_size, num_classes=num_classes)

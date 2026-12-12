@@ -81,9 +81,9 @@ class MedDataset(Dataset):
                 self._cache.popitem(last=False)
         return result
 
-    def __getitem__(self, index):
+    def _read_slice(self, patient, z):
         from scipy.ndimage import zoom
-        patient, z = self.slice_index[index]
+
         image, mask = self._load_volume(patient)
         depth = image.shape[0]
         indices = [max(0, z - 1), z, min(depth - 1, z + 1)]
@@ -95,6 +95,11 @@ class MedDataset(Dataset):
             stack = zoom(stack, (1, *factors), order=1, prefilter=False)
             if target is not None:
                 target = zoom(target, factors, order=0, prefilter=False)
+        return stack, target, original_size
+
+    def __getitem__(self, index):
+        patient, z = self.slice_index[index]
+        stack, target, original_size = self._read_slice(patient, z)
         sample = {'id': patient, 'slice_index': z, 'input': stack,
                   'original_size': np.asarray(original_size, dtype=np.int64)}
         if target is not None:

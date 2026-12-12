@@ -86,8 +86,7 @@ def main():
     parser.add_argument('--is_thop', type=parse_bool, nargs='?', const=True, default=True,
                         help='Calculate inference GFLOPs with fvcore; false disables tracing')
     parser.add_argument('--path_image', type=str,
-                        required=True,
-                        help="ACDC or MnM root / training directory")
+                        help='Original data directory; optional for UTAH2018 training from an indexed slice cache')
     parser.add_argument('--pretrained', type=str, default=None, help='')
     parser.add_argument('--modelname', type=str, default="Wave", choices=tuple(MODEL_REGISTRY), help='model name')
     parser.add_argument('--dataname', type=str, default="ACDC", choices=tuple(DATASETS), help="dataset name")
@@ -103,11 +102,21 @@ def main():
                         help='Read preprocessed EMIDEC volumes from this directory')
     parser.add_argument('--emidec_roi', action='store_true',
                         help='Use the 112x112 EMIDEC ROI at 1 mm in-plane spacing')
+    parser.add_argument('--utah_slice_cache', type=Path,
+                        help='Read preprocessed UTAH2018 slices from this directory')
+    parser.add_argument('--prepare_utah_slice_cache', action='store_true',
+                        help='Create missing UTAH2018 cache files on this machine before training')
     parser.add_argument('--image_size', type=int, nargs=2, default=(224, 224), metavar=('H', 'W'))
     parser.add_argument('--volume_size', type=int, nargs=3, default=(32,128,128), metavar=('D','H','W'))
     parser.add_argument('--base_channels', type=int, default=16)
     parser.add_argument('--num_workers', type=int, default=0)
     arg = parser.parse_args()
+    if arg.utah_slice_cache is not None and (arg.dataname != 'UTAH2018' or MODEL_REGISTRY[arg.modelname] == '3d'):
+        parser.error('--utah_slice_cache requires UTAH2018 and a 2D or 2.5D model')
+    if arg.prepare_utah_slice_cache and arg.utah_slice_cache is None:
+        parser.error('--prepare_utah_slice_cache requires --utah_slice_cache')
+    if arg.path_image is None and (arg.utah_slice_cache is None or arg.prepare_utah_slice_cache):
+        parser.error('--path_image is required unless training from a prebuilt UTAH2018 slice cache')
     arg.emidec_roi = arg.emidec_roi or arg.emidec_roi_cache is not None
     if arg.emidec_roi:
         if arg.dataname != 'EMIDEC' or MODEL_REGISTRY[arg.modelname] != '2.5d':
@@ -125,13 +134,14 @@ def main():
 
     if any(fold not in range(5) for fold in arg.folds) or len(set(arg.folds)) != len(arg.folds):
         parser.error("--folds must contain distinct values from 0 to 4")
-    try:
-        arg.path_image = dataset.resolve_acdc_root(arg.path_image) if arg.dataname == 'ACDC' else str(Path(arg.path_image).expanduser().resolve())
-    except FileNotFoundError as exc:
-        parser.error(str(exc))
+    if arg.path_image is not None:
+        try:
+            arg.path_image = dataset.resolve_acdc_root(arg.path_image) if arg.dataname == 'ACDC' else str(Path(arg.path_image).expanduser().resolve())
+        except FileNotFoundError as exc:
+            parser.error(str(exc))
     spatial = tuple(arg.volume_size) if MODEL_REGISTRY[arg.modelname] == '3d' else tuple(arg.image_size)
     print(f'Model: {arg.modelname}; input: {MODEL_REGISTRY[arg.modelname]} {spatial}; '
-          f'train batch: {arg.train_batch_size}; folds: {arg.folds}; data: {arg.path_image}')
+          f'train batch: {arg.train_batch_size}; folds: {arg.folds}; data: {arg.path_image or arg.utah_slice_cache}')
     arg.csv_path = arg.csv_path or str(PROJECT_ROOT / DATASETS[arg.dataname])
     if arg.dataname == 'MnM':
         arg.metadata_path = arg.metadata_path or str(PROJECT_ROOT / 'MnMs_metadata.csv')
@@ -139,6 +149,8 @@ def main():
     class_names = ('LA',) if num_classes == 2 else ('Cavity', 'MYO', 'Infarction', 'NoReflow') if num_classes == 5 else ('RV', 'MYO', 'LV')
     if arg.dataname == 'UTAH2018':
         from utah_data import ensure_folds
+        if arg.path_image is None and not Path(arg.csv_path).is_file():
+            parser.error('Cache-only training requires the same fold CSV used to prepare the cache')
         ensure_folds(arg.path_image, arg.csv_path)
     if arg.dataname == 'EMIDEC':
         from emidec_data import ensure_folds
@@ -149,14 +161,23 @@ def main():
     for fold in arg.folds:
         if not frame[f'Fold_{fold}'].isin((0, 1)).all():
             parser.error('Fold columns must contain only 0 (validation) or 1 (training)')
+    device, gpu_ids = select_device(arg.train_mode, arg.gpu_ids)
+    if arg.train_mode == 'multi' and arg.train_batch_size < len(gpu_ids):
+        parser.error('Total training batch size must be at least the GPU count')
+
+    if arg.prepare_utah_slice_cache:
+        from prepare_utah_slices import prepare_slices
+        from utah_data import UTAH2018Dataset
+
+        source = UTAH2018Dataset(arg.path_image, frame['ID'], output_size=None, cache_size=0)
+        prepare_slices(source, arg.utah_slice_cache, arg.image_size)
+        del source
+
     for fold in arg.folds:
         print("Training fold:", fold)
         np.random.seed(100)
         torch.manual_seed(100)
 
-        device, gpu_ids = select_device(arg.train_mode, arg.gpu_ids)
-        if arg.train_mode == 'multi' and arg.train_batch_size < len(gpu_ids):
-            raise ValueError("Total training batch size must be at least the GPU count")
         print(f"Mode: {arg.train_mode}; device: {device}; GPU ids: {gpu_ids}")
         save_dir = os.path.join(arg.checkpoint_dir, arg.dataname, arg.modelname)
         os.makedirs(save_dir, exist_ok=True)
@@ -165,6 +186,8 @@ def main():
         config = dict(vars(arg))
         if arg.emidec_roi_cache is not None:
             config['emidec_roi_cache'] = str(arg.emidec_roi_cache.resolve())
+        if arg.utah_slice_cache is not None:
+            config['utah_slice_cache'] = str(arg.utah_slice_cache.resolve())
         config['input_dim'] = MODEL_REGISTRY[arg.modelname]
         config['initialization'] = ('checkpoint' if arg.pretrained else
                                     'scratch (xavier_uniform_)' if arg.modelname in WAVE_MODELS
@@ -188,9 +211,9 @@ def main():
         listTrainPatients = list(frame["ID"][frame["Fold_{}".format(fold)] == 1])
         listValPatients = list(frame["ID"][frame["Fold_{}".format(fold)] == 0])
         train_set = build_dataset(arg.modelname, arg.path_image, listTrainPatients, volume_size=arg.volume_size, transforms=train_transforms, mode="train", output_size=arg.image_size, dataname=arg.dataname, metadata_path=arg.metadata_path, emidec_roi=arg.emidec_roi,
-                              emidec_roi_cache=arg.emidec_roi_cache)
+                              emidec_roi_cache=arg.emidec_roi_cache, utah_slice_cache=arg.utah_slice_cache)
         val_set = build_dataset(arg.modelname, arg.path_image, listValPatients, volume_size=arg.volume_size, transforms=val_transforms, mode="val", output_size=arg.image_size, dataname=arg.dataname, metadata_path=arg.metadata_path, emidec_roi=arg.emidec_roi,
-                              emidec_roi_cache=arg.emidec_roi_cache)
+                              emidec_roi_cache=arg.emidec_roi_cache, utah_slice_cache=arg.utah_slice_cache)
 
         if not listTrainPatients or not listValPatients or set(listTrainPatients) & set(listValPatients):
             raise ValueError("Expected non-empty, disjoint patient splits")
@@ -199,10 +222,15 @@ def main():
         train_sampler = None
         if arg.dataname == 'EMIDEC' and MODEL_REGISTRY[arg.modelname] != '3d':
             train_sampler = train_set.lesion_sampler()
+        use_cuda = device.type == 'cuda'
+        loader_options = dict(
+            num_workers=arg.num_workers,
+            pin_memory=use_cuda,
+            persistent_workers=arg.utah_slice_cache is not None and arg.num_workers > 0,
+        )
         train_loader = DataLoader(train_set, batch_size=arg.train_batch_size,
-                                  shuffle=train_sampler is None, sampler=train_sampler,
-                                  num_workers=arg.num_workers, pin_memory=(device.type == "cuda"))
-        val_loader = DataLoader(val_set, batch_size=arg.val_batch_size, shuffle=False, num_workers=arg.num_workers, pin_memory=(device.type == "cuda"))
+                                  shuffle=train_sampler is None, sampler=train_sampler, **loader_options)
+        val_loader = DataLoader(val_set, batch_size=arg.val_batch_size, shuffle=False, **loader_options)
         dataloaders = {'train': train_loader, 'val': val_loader}
 
         # Load on the unwrapped model: both single/multi checkpoints are supported.
@@ -243,7 +271,8 @@ def main():
 
             model.train()
             for sample in tqdm(dataloaders['train']):
-                input, target = sample["input"].to(device), sample["target"].long().to(device)
+                input = sample["input"].to(device, non_blocking=use_cuda)
+                target = sample["target"].to(device, dtype=torch.long, non_blocking=use_cuda)
                 optimizer.zero_grad(set_to_none=True)
                 output = model(input)
 
@@ -273,7 +302,8 @@ def main():
             model.eval()
             with torch.no_grad():
                 for sample in tqdm(dataloaders['val']):
-                    input, target = sample["input"].to(device), sample["target"].long().to(device)
+                    input = sample["input"].to(device, non_blocking=use_cuda)
+                    target = sample["target"].to(device, dtype=torch.long, non_blocking=use_cuda)
                     output = model(input)
 
                     loss = segmentation_loss(criterion, output, target)

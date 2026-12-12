@@ -215,3 +215,55 @@ placement. No deformable attention remains; checkpoints are model-specific.
 python main.py --modelname WaveFour --dataname EMIDEC --path_image /data/EMIDEC --folds 0 1 2 3 4
 python test.py --modelname WaveFour --dataname EMIDEC --path_image /data/EMIDEC --fold 0 --pretrained checkpoint/EMIDEC/WaveFour/best_fold_0.pt --save_pred
 ```
+
+### UTAH2018 cached training on a CUDA server
+
+From the project directory on the server, activate its CUDA-enabled PyTorch
+environment and set paths for the original data and a writable cache directory.
+Prefer a local SSD for the cache when available.
+
+```bash
+DATA=/path/to/2018_UTAH_MICCAI
+SLICE_CACHE=/path/to/local/utah_slice_cache
+
+python -u main.py --dataname UTAH2018 --path_image "$DATA" \
+  --modelname Wave --folds 0 --train_mode single --gpu_ids 0 --num_workers 4 \
+  --utah_slice_cache "$SLICE_CACHE" --prepare_utah_slice_cache
+```
+
+The first run builds the cache for the cases in the fold CSV. Subsequent runs
+reuse matching cache files. The default 224 by 224 cache for 100 cases takes
+about 2.1 GiB. Use a cache directory that survives between runs if you want to
+reuse it. Cached 2D and 2.5D training keeps random slice order and online
+augmentation. For multiple GPUs on the same server, use `--train_mode multi`
+with comma-separated visible IDs such as `--gpu_ids 0,1`.
+
+To prepare separately, run
+`python prepare_utah_slices.py --path_image "$DATA" --output_dir "$SLICE_CACHE"`.
+Pass matching `--image_size H W` and `--csv_path` values if overriding the
+defaults. To train or evaluate with a prebuilt cache, pass
+`--utah_slice_cache "$SLICE_CACHE"` to `main.py` or `test.py`.
+
+#### Prepare on Windows and train from the cache on Linux
+
+On the source computer, run this from the project directory. Existing
+matching slice files are reused, and the command writes a portable JSON index.
+
+```powershell
+.\.venv\Scripts\python.exe prepare_utah_slices.py --path_image 'D:\data_download\2018_UTAH_MICCAI' --output_dir utah_slice_cache
+```
+
+Copy the entire `utah_slice_cache` directory (the `.npy` files and
+`index-224x224.json`) and use the same fold CSV on the server. From the
+extracted project with the server's CUDA environment active, run:
+
+```bash
+python -u main.py --dataname UTAH2018 --modelname Wave --folds 0 \
+  --train_mode single --gpu_ids 0 --num_workers 4 \
+  --utah_slice_cache /path/to/utah_slice_cache
+```
+
+With only `--utah_slice_cache`, training and its built-in validation use the
+uploaded slices and labels. Pass the same `--image_size` and `--csv_path` if
+you prepared with custom values. For native-resolution metrics and prediction
+export with `test.py`, keep the original NRRD files available on the server.
