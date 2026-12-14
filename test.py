@@ -19,6 +19,8 @@ from main import MODEL_REGISTRY, WAVE_MODELS, build_model, validate_model_config
 
 
 def emidec_metrics(prediction, target, spacing):
+    from extract_emidec_presence import lesion_fields
+
     if prediction.shape != target.shape or target.ndim != 3:
         raise ValueError('EMIDEC requires matching 3D masks')
     myocardium_size = np.count_nonzero(target >= 2)
@@ -38,6 +40,8 @@ def emidec_metrics(prediction, target, spacing):
         fields[f'VolDiff_{region}_mm3'] = round(difference * np.prod(spacing), 2)
         if region != 'MYO':
             fields[f'VolDiffRatio_{region}_pct'] = 100 * difference / myocardium_size
+    fields.update(lesion_fields(target, spacing, 'GT'))
+    fields.update(lesion_fields(prediction, spacing, 'Pred'))
     return fields
 
 

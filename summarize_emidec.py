@@ -2,6 +2,9 @@
 
 Input: patient_results_fold_0.csv through patient_results_fold_4.csv.
 Optional --presence CSV: patient_id,GT_MI_present,GT_NR_present (0/1 or True/False).
+GT_MI_mm3 and GT_NR_mm3 enable positive-only cohort tertiles (ties stay together).
+Detection is patient-level, not spatial: any predicted voxel counts as present.
+Rates are fractions. An undefined denominator or unavailable result stays blank.
 Raw all_patients.csv preserves Dice fractions. All summaries use percentage
 points for Dice and the original mm, mm3 and percentage units otherwise.
 """
@@ -70,13 +73,53 @@ def describe(scores, region, status='ok'):
     return rows
 
 
-def positive_summary(patients, scores, presence):
-    flags = patients
+def attach_lesions(patients, presence):
+    result = patients.copy()
     if presence:
         flags = pd.read_csv(presence, dtype={'patient_id': str}).set_index('patient_id')
         if not flags.index.is_unique or set(flags.index) != set(patients.index):
             raise ValueError('Presence CSV must match all patient IDs exactly once')
-        flags = flags.loc[patients.index]
+        if not {'GT_MI_present', 'GT_NR_present'}.issubset(flags.columns):
+            raise ValueError('Presence CSV requires GT_MI_present and GT_NR_present')
+        for region in ('MI', 'NR'):
+            for suffix in ('present', 'mm3'):
+                column = f'GT_{region}_{suffix}'
+                if column not in flags:
+                    continue
+                incoming = flags.loc[patients.index, column]
+                if column in result:
+                    old = result[column].dropna()
+                    if not np.allclose(old.astype(float), incoming.loc[old.index].astype(float)):
+                        raise ValueError(f'Conflicting {column} in presence CSV')
+                result[column] = incoming
+    for source in ('GT', 'Pred'):
+        for region in ('MI', 'NR'):
+            flag = f'{source}_{region}_present'
+            volume = f'{source}_{region}_mm3'
+            if flag in result:
+                values = result[flag].astype(str).str.strip().str.lower().map(
+                    {'true': 1, 'false': 0, '1': 1, '0': 0, '1.0': 1, '0.0': 0})
+                if values.isna().any():
+                    raise ValueError(f'Invalid or incomplete {flag}')
+                result[flag] = values
+            if volume in result:
+                values = pd.to_numeric(result[volume])
+                if not np.isfinite(values).all() or (values < 0).any():
+                    raise ValueError(f'Invalid or incomplete {volume}')
+                result[volume] = values
+                present = values.gt(0).astype(int)
+                if flag in result and not result[flag].eq(present).all():
+                    raise ValueError(f'{flag} conflicts with {volume}')
+                result[flag] = present
+        for suffix in ('present', 'mm3'):
+            infarct, core = [f'{source}_{region}_{suffix}' for region in ('MI', 'NR')]
+            if core in result and infarct in result and (result[core] > result[infarct]).any():
+                raise ValueError(f'{core} cannot exceed {infarct}')
+    return result
+
+
+def positive_summary(patients, scores, presence=None):
+    flags = attach_lesions(patients, presence) if presence else patients
     rows = []
     for region in ('MI', 'NR'):
         column = f'GT_{region}_present'
@@ -84,11 +127,53 @@ def positive_summary(patients, scores, presence):
             print(f'{column} missing: positive-only analysis unavailable')
             rows.extend(describe(scores.iloc[:0], region, 'missing_' + column))
             continue
-        mask = flags[column].astype(str).str.strip().str.lower().map(
-            {'true': True, 'false': False, '1': True, '0': False, '1.0': True, '0.0': False})
-        if mask.isna().any():
-            raise ValueError(f'Invalid or incomplete {column}')
+        mask = flags[column].eq(1)
         rows.extend(describe(scores.loc[mask], region))
+    return pd.DataFrame(rows)
+
+
+def detection_summary(patients):
+    rows = []
+    for region in ('MI', 'NR'):
+        columns = [f'{source}_{region}_present' for source in ('GT', 'Pred')]
+        missing = [name for name in columns if name not in patients]
+        if missing:
+            rows.append(dict(region=region, status='missing_' + '_and_'.join(missing)))
+            continue
+        actual, predicted = [patients[name].eq(1) for name in columns]
+        tp = int((actual & predicted).sum())
+        fn = int((actual & ~predicted).sum())
+        tn = int((~actual & ~predicted).sum())
+        fp = int((~actual & predicted).sum())
+        rows.append(dict(region=region, status='ok', n=len(patients), TP=tp, FP=fp, TN=tn, FN=fn,
+                         sensitivity=tp / (tp + fn) if tp + fn else None,
+                         specificity=tn / (tn + fp) if tn + fp else None,
+                         precision=tp / (tp + fp) if tp + fp else None,
+                         miss_rate=fn / (tp + fn) if tp + fn else None,
+                         false_positive_rate=fp / (fp + tn) if fp + tn else None))
+    return pd.DataFrame(rows, columns=['region', 'status', 'n', 'TP', 'FP', 'TN', 'FN',
+                                       'sensitivity', 'specificity', 'precision', 'miss_rate',
+                                       'false_positive_rate'])
+
+
+def size_summary(patients, scores):
+    rows = []
+    for region in ('MI', 'NR'):
+        column = f'GT_{region}_mm3'
+        volume = patients[column] if column in patients else pd.Series(index=patients.index, dtype=float)
+        positive = volume[volume > 0]
+        lower, upper = positive.quantile([1 / 3, 2 / 3])
+        groups = {'small': positive <= lower,
+                  'medium': (positive > lower) & (positive <= upper),
+                  'large': positive > upper}
+        for group, mask in groups.items():
+            subset = scores.loc[positive.index[mask]]
+            status = 'ok' if column in patients else 'missing_' + column
+            for row in describe(subset, region, status):
+                row.update(size=group, p33_mm3=lower, p67_mm3=upper)
+                if status == 'ok' and subset.empty:
+                    row['status'] = 'empty_group'
+                rows.append(row)
     return pd.DataFrame(rows)
 
 
@@ -116,10 +201,10 @@ def paired_tests(patients, scores, directories):
 
 
 def summarize(directory, output, presence=None, compare=()):
-    patients = load_results(directory)
+    patients = attach_lesions(load_results(directory), presence)
     scores = scaled_metrics(patients)
     official = pd.DataFrame([row for region in REGIONS for row in describe(scores, region)])
-    positive = positive_summary(patients, scores, presence)
+    positive = positive_summary(patients, scores)
     tests = paired_tests(patients, scores, compare)
     folds = scores.rename(columns={column: column + '_pct' for column in DICE})
     grouped = folds.groupby(patients.fold)
@@ -128,6 +213,8 @@ def summarize(directory, output, presence=None, compare=()):
     output.mkdir(parents=True, exist_ok=True)
     tables = {'all_patients': patients.reset_index(), 'official_summary': official,
               'fold_summary': fold_means.reset_index(), 'positive_summary': positive,
+              'detection_summary': detection_summary(patients),
+              'size_summary': size_summary(patients, scores),
               'statistical_tests': tests}
     for name, table in tables.items():
         table.to_csv(output / f'{name}.csv', index=False, encoding='utf-8-sig')
