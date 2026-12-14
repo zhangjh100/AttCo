@@ -18,6 +18,29 @@ from main import MODEL_REGISTRY, WAVE_MODELS, build_model, validate_model_config
 
 
 
+def emidec_metrics(prediction, target, spacing):
+    if prediction.shape != target.shape or target.ndim != 3:
+        raise ValueError('EMIDEC requires matching 3D masks')
+    myocardium_size = np.count_nonzero(target >= 2)
+    if not myocardium_size:
+        raise ValueError('EMIDEC reference myocardium is empty')
+    fields = {}
+    for region, threshold in (('MYO', 2), ('MI', 3), ('NR', 4)):
+        predicted = prediction >= threshold
+        actual = target >= threshold
+        pred_size = np.count_nonzero(predicted)
+        ref_size = np.count_nonzero(actual)
+        total = pred_size + ref_size
+        difference = abs(pred_size - ref_size)
+        fields[f'Dice_{region}'] = 2 * np.count_nonzero(predicted & actual) / total if total else 1.0
+        if region == 'MYO':
+            fields['HD_MYO_mm'] = metrics.Hausdorff_distance(actual, predicted, spacing)
+        fields[f'VolDiff_{region}_mm3'] = round(difference * np.prod(spacing), 2)
+        if region != 'MYO':
+            fields[f'VolDiffRatio_{region}_pct'] = 100 * difference / myocardium_size
+    return fields
+
+
 def patient_results_table(volume_results):
     if set(volume_results["phase"]) == {"LGE"}:
         if volume_results.duplicated(["model", "fold", "checkpoint", "patient_id"]).any():
@@ -151,25 +174,29 @@ def main():
         if args.emidec_roi:
             from emidec_data import restore_roi_prediction
             prediction = sitk.GetArrayFromImage(restore_roi_prediction(prediction, reference))
-        target = sitk.GetArrayFromImage(read_phase_image(record, mask=True))
-        scores.update(prediction[None], target[None], [volume_id])
-        dice = scores.compute()[-1]
-        # SimpleITK spacing is XYZ; NumPy masks have axes ZYX.
-        spacing = tuple(reversed(reference.GetSpacing()))
-        distances = np.asarray([
-            metrics.surface_distance_metrics(target == c, prediction == c, spacing=spacing)
-            for c in range(1, num_classes)
-        ])
-        distance_fields = {}
-        for name, values in zip(('HD', 'HD95', 'ASSD'), distances.T):
-            distance_fields[f'{name}_mean_mm'] = float(values.mean())
-            distance_fields.update({f'{name}_{c}_mm': float(v) for c, v in zip(class_names, values)})
+        mask = read_phase_image(record, mask=True)
+        target = sitk.GetArrayFromImage(mask)
+        if args.dataname == 'EMIDEC':
+            fields = emidec_metrics(prediction, target, mask.GetSpacing()[::-1])
+        else:
+            scores.update(prediction[None], target[None], [volume_id])
+            dice = scores.compute()[-1]
+            # SimpleITK spacing is XYZ; NumPy masks have axes ZYX.
+            spacing = tuple(reversed(reference.GetSpacing()))
+            distances = np.asarray([
+                metrics.surface_distance_metrics(target == c, prediction == c, spacing=spacing)
+                for c in range(1, num_classes)
+            ])
+            distance_fields = {}
+            for name, values in zip(('HD', 'HD95', 'ASSD'), distances.T):
+                distance_fields[f'{name}_mean_mm'] = float(values.mean())
+                distance_fields.update({f'{name}_{c}_mm': float(v) for c, v in zip(class_names, values)})
+            fields = dict(Dice_mean=float(dice.mean()), **distance_fields,
+                          **{f'Dice_{name}': float(value) for name, value in zip(class_names, dice)})
         rows.append(dict(model=args.modelname, fold=args.fold,
                          checkpoint=str(Path(args.pretrained).resolve()),
                          volume_id=volume_id, patient_id=record['patient_id'],
-                         phase=record['phase'], Dice_mean=float(dice.mean()),
-                         **distance_fields,
-                         **{f'Dice_{c}': float(v) for c,v in zip(class_names,dice)}))
+                         phase=record['phase'], **fields))
         if args.save_pred:
             native = prediction.copy()
             if args.dataname == 'MnM':
@@ -222,6 +249,19 @@ def main():
     print('Patient-phase results:', volume_csv)
     print('Patient-level results (one row per patient):', patient_csv)
     print('Patients:', len(patient_results))
+    if args.dataname == 'EMIDEC':
+        print('EMIDEC patient means:')
+        for region in ('MYO', 'MI', 'NR'):
+            dice = patient_results[f'Dice_{region}'].mean()
+            difference = patient_results[f'VolDiff_{region}_mm3'].mean()
+            if region == 'MYO':
+                distance = patient_results['HD_MYO_mm'].mean()
+                extra = f'HD = {distance:.2f} mm'
+            else:
+                ratio = patient_results[f'VolDiffRatio_{region}_pct'].mean()
+                extra = f'VolDiffRatio = {ratio:.2f}%'
+            print(f'{region}: Dice = {dice:.2%}, VolDiff = {difference:.2f} mm^3, {extra}')
+        return
     mean_dice = scores.compute().mean(axis=0)
     print('Original-grid patient-phase volume Dice:', dict(zip(class_names, mean_dice)))
     print('Mean Dice:', float(mean_dice.mean()))
